@@ -4,20 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "clipstack"
-version = "0.1.0"
-description = "🚀 A powerful CLI clipboard stack manager for developers"
+version = "0.2.0"
+description = "🚀 A powerful CLI clipboard stack manager with cross-device sync"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.8"
 authors = [
     {name = "zhangzqc", email = "zhq951005@163.com"},
 ]
-keywords = ["clipboard", "cli", "stack", "developer-tools", "terminal"]
+keywords = ["clipboard", "cli", "stack", "developer-tools", "terminal", "sync", "cross-device"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.8",
     "Programming Language :: Python :: 3.9",
@@ -28,14 +29,25 @@ classifiers = [
     "Topic :: System :: Clipboard",
 ]
 
-[project.scripts]
-cs = "clipstack.cli:main"
+dependencies = [
+    "colorama>=0.4.6; os_name == 'nt'",
+]
 
 [project.optional-dependencies]
+sync = [
+    "websockets>=12.0",
+]
 dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
+    "pyinstaller>=6.0",
 ]
+all = [
+    "websockets>=12.0",
+]
+
+[project.scripts]
+cs = "clipstack.cli:main"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

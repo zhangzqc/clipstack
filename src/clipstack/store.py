@@ -14,7 +14,18 @@ from pathlib import Path
 from typing import Generator, List, Optional, Tuple
 
 
-DEFAULT_DB_PATH = os.path.expanduser("~/.local/share/clipstack/clipstack.db")
+def _default_db_path() -> str:
+    """Return the default database path based on the OS."""
+    if os.name == "nt":
+        # Windows: %APPDATA%/clipstack/clipstack.db
+        appdata = os.environ.get("APPDATA", os.path.expanduser("~"))
+        return os.path.join(appdata, "clipstack", "clipstack.db")
+    else:
+        # Linux/macOS: ~/.local/share/clipstack/clipstack.db
+        return os.path.expanduser("~/.local/share/clipstack/clipstack.db")
+
+
+DEFAULT_DB_PATH = _default_db_path()
 
 
 class ClipStackError(Exception):

@@ -2,22 +2,154 @@
 
 import argparse
 import json
+import os
+import shutil
+import subprocess
 import sys
 from datetime import datetime
+from typing import Optional
 
 from . import __version__
 from .store import ClipStore, ClipStackError, EntryNotFoundError
 
-# Color codes for terminal output
-BOLD = "\033[1m"
-DIM = "\033[2m"
-RED = "\033[31m"
-GREEN = "\033[32m"
-YELLOW = "\033[33m"
-BLUE = "\033[34m"
-CYAN = "\033[36m"
-RESET = "\033[0m"
+# ---------------------------------------------------------------------------
+# Windows ANSI color support
+# ---------------------------------------------------------------------------
+_IS_WINDOWS = os.name == "nt"
+_ANSI_ENABLED = True
 
+if _IS_WINDOWS:
+    try:
+        os.system("")  # Enable ANSI on Windows 10+
+        try:
+            import colorama  # noqa: F401
+            colorama.just_fix_windows_console()
+        except ImportError:
+            pass
+    except Exception:
+        _ANSI_ENABLED = False
+else:
+    _ANSI_ENABLED = True
+
+
+# Color codes for terminal output
+BOLD = "\033[1m" if _ANSI_ENABLED else ""
+DIM = "\033[2m" if _ANSI_ENABLED else ""
+RED = "\033[31m" if _ANSI_ENABLED else ""
+GREEN = "\033[32m" if _ANSI_ENABLED else ""
+YELLOW = "\033[33m" if _ANSI_ENABLED else ""
+BLUE = "\033[34m" if _ANSI_ENABLED else ""
+CYAN = "\033[36m" if _ANSI_ENABLED else ""
+RESET = "\033[0m" if _ANSI_ENABLED else ""
+
+
+# ---------------------------------------------------------------------------
+# Clipboard helpers
+# ---------------------------------------------------------------------------
+
+def _copy_to_clipboard(content: str) -> bool:
+    """Copy content to the system clipboard.
+
+    Returns True on success, False on failure.
+    """
+    try:
+        if _IS_WINDOWS:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-command", "Set-Clipboard -Value '$input'"],
+                input=content,
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            return proc.returncode == 0
+        elif sys.platform == "darwin":
+            proc = subprocess.run(
+                ["pbcopy"],
+                input=content,
+                text=True,
+                capture_output=True,
+                timeout=10,
+            )
+            return proc.returncode == 0
+        else:
+            # Linux — try xclip first, then xsel, then wl-copy
+            for cmd_name in ["xclip", "xsel", "wl-copy"]:
+                if shutil.which(cmd_name):
+                    if cmd_name == "xclip":
+                        proc = subprocess.run(
+                            ["xclip", "-selection", "clipboard"],
+                            input=content, text=True,
+                            capture_output=True, timeout=10,
+                        )
+                    elif cmd_name == "xsel":
+                        proc = subprocess.run(
+                            ["xsel", "--clipboard", "--input"],
+                            input=content, text=True,
+                            capture_output=True, timeout=10,
+                        )
+                    else:  # wl-copy
+                        proc = subprocess.run(
+                            ["wl-copy"],
+                            input=content, text=True,
+                            capture_output=True, timeout=10,
+                        )
+                    return proc.returncode == 0
+            return False
+    except (subprocess.SubprocessError, OSError, FileNotFoundError):
+        return False
+
+
+def _paste_from_clipboard() -> Optional[str]:
+    """Read content from the system clipboard.
+
+    Returns the clipboard text, or None on failure.
+    """
+    try:
+        if _IS_WINDOWS:
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-command", "Get-Clipboard"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if proc.returncode == 0:
+                return proc.stdout.rstrip("\r\n") or None
+            return None
+        elif sys.platform == "darwin":
+            proc = subprocess.run(
+                ["pbpaste"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if proc.returncode == 0:
+                return proc.stdout or None
+            return None
+        else:
+            # Linux — try xclip, xsel, wl-paste
+            for cmd_name in ["xclip", "xsel", "wl-paste"]:
+                if shutil.which(cmd_name):
+                    if cmd_name == "xclip":
+                        proc = subprocess.run(
+                            ["xclip", "-selection", "clipboard", "-o"],
+                            capture_output=True, text=True, timeout=10,
+                        )
+                    elif cmd_name == "xsel":
+                        proc = subprocess.run(
+                            ["xsel", "--clipboard", "--output"],
+                            capture_output=True, text=True, timeout=10,
+                        )
+                    else:  # wl-paste
+                        proc = subprocess.run(
+                            ["wl-paste"],
+                            capture_output=True, text=True, timeout=10,
+                        )
+                    if proc.returncode == 0:
+                        return proc.stdout or None
+            return None
+    except (subprocess.SubprocessError, OSError, FileNotFoundError):
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Formatting helpers
+# ---------------------------------------------------------------------------
 
 def _fmt_time(timestamp: float) -> str:
     """Format a Unix timestamp to a human-readable relative time."""
@@ -52,9 +184,9 @@ def _print_entry(entry: dict, index: int = None, verbose: bool = False):
 
     print(f"{pin_icon} {prefix} {content}")
     if tags_str:
-        print(f"     {tags_str} {time_str}")
+        print(f"   {tags_str} {time_str}")
     elif not verbose:
-        print(f"     {time_str}")
+        print(f"   {time_str}")
 
 
 def _print_entry_content_only(entry: dict):
@@ -62,14 +194,28 @@ def _print_entry_content_only(entry: dict):
     print(entry["content"], end="")
 
 
+# ---------------------------------------------------------------------------
+# Command handlers
+# ---------------------------------------------------------------------------
+
 def cmd_push(args, store: ClipStore):
     """Push content onto the stack."""
     if args.content:
         content = " ".join(args.content)
     elif not sys.stdin.isatty():
         content = sys.stdin.read().rstrip("\n")
+    elif args.clipboard:
+        # Explicitly read from system clipboard
+        content = _paste_from_clipboard()
+        if not content:
+            print(f"{RED}Error: System clipboard is empty or unavailable.{RESET}", file=sys.stderr)
+            sys.exit(1)
     else:
-        print(f"{RED}Error: No content provided. Use 'cs push <text>' or pipe input.{RESET}", file=sys.stderr)
+        print(
+            f"{RED}Error: No content provided. Use 'cs push <text>', pipe input, "
+            f"or 'cs push --clipboard'.{RESET}",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     tags = args.tag if args.tag else None
@@ -107,8 +253,9 @@ def cmd_search(args, store: ClipStore):
     if not entries:
         print(f"{DIM}No matches found{RESET}")
         return
+    verbose = getattr(args, "verbose", False)
     for i, entry in enumerate(entries):
-        _print_entry(entry, index=i + 1, verbose=args.verbose)
+        _print_entry(entry, index=i + 1, verbose=verbose)
 
 
 def cmd_get(args, store: ClipStore):
@@ -122,6 +269,34 @@ def cmd_get(args, store: ClipStore):
         _print_entry_content_only(entry)
     else:
         _print_entry(entry, verbose=True)
+
+
+def cmd_yank(args, store: ClipStore):
+    """Copy an entry's content to the system clipboard."""
+    try:
+        entry = store.get(args.id)
+    except EntryNotFoundError:
+        print(f"{RED}Entry {args.id} not found{RESET}", file=sys.stderr)
+        sys.exit(1)
+
+    content = entry["content"]
+    if _copy_to_clipboard(content):
+        print(f"{GREEN}✓ Yanked{RESET} [{args.id}] to clipboard ({len(content)} chars)", file=sys.stderr)
+    else:
+        # Fallback: just print to stdout so user can pipe manually
+        print(f"{YELLOW}⚠ Could not copy to clipboard; falling back to stdout.{RESET}", file=sys.stderr)
+        print(content, end="")
+
+
+def cmd_paste(args, store: ClipStore):
+    """Push current system clipboard content onto the stack."""
+    content = _paste_from_clipboard()
+    if not content:
+        print(f"{RED}Error: System clipboard is empty or unavailable.{RESET}", file=sys.stderr)
+        sys.exit(1)
+    tags = args.tag if args.tag else None
+    entry = store.push(content, tags=tags)
+    print(f"{GREEN}✓ Pasted{RESET} [{entry['id']}] from clipboard ({len(content)} chars)", file=sys.stderr)
 
 
 def cmd_delete(args, store: ClipStore):
@@ -176,20 +351,128 @@ def cmd_stats(args, store: ClipStore):
     print(f"  DB path:        {stats['db_path']}")
 
 
+def cmd_sync(args, store: ClipStore):
+    """Handle sync subcommands (serve / connect)."""
+    try:
+        from .sync import RelayServer, SyncClient, generate_match_code
+    except ImportError:
+        print(f"{RED}Error: sync module not available. Install with: pip install clipstack[sync]{RESET}", file=sys.stderr)
+        sys.exit(1)
+
+    subcmd = args.sync_action
+
+    if subcmd == "serve":
+        host = getattr(args, "host", "0.0.0.0")
+        port = getattr(args, "port", 9876)
+        code = generate_match_code()
+        print(f"📡 Relay server starting on ws://{host}:{port}")
+        print(f"🔑 Match code: {code}")
+        print()
+        print(f"Share this code with the connecting device:")
+        print(f"  cs sync connect ws://<this-ip>:{port} --code {code}")
+        print()
+        print("Press Ctrl+C to stop.")
+        print()
+        import logging
+        logging.basicConfig(level=logging.INFO, format="%(message)s")
+        server = RelayServer(host=host, port=port)
+        try:
+            server.run()
+        except KeyboardInterrupt:
+            print("\n👋 Relay server stopped.")
+
+    elif subcmd == "connect":
+        server_url = args.url
+        match_code = args.code
+        if not match_code:
+            print(f"{RED}Error: Match code required. Use --code <CODE>{RESET}", file=sys.stderr)
+            sys.exit(1)
+        print(f"🔗 Connecting to {server_url} with code {match_code}...")
+        import logging
+        logging.basicConfig(level=logging.INFO, format="%(message)s")
+        client = SyncClient(store, server_url, match_code)
+        try:
+            import asyncio
+            asyncio.run(client.connect())
+        except KeyboardInterrupt:
+            client.disconnect()
+            print("\n👋 Sync disconnected.")
+    else:
+        print(f"{RED}Unknown sync action: {subcmd}{RESET}", file=sys.stderr)
+        print("Use 'cs sync serve' or 'cs sync connect'", file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_relay(args, store: ClipStore):
+    """Quick-start a relay server (alias for sync serve)."""
+    try:
+        from .sync import RelayServer, generate_match_code
+    except ImportError:
+        print(f"{RED}Error: sync module not available. Install with: pip install clipstack[sync]{RESET}", file=sys.stderr)
+        sys.exit(1)
+
+    host = getattr(args, "host", "0.0.0.0")
+    port = getattr(args, "port", 9876)
+    code = generate_match_code()
+
+    print()
+    print("╔══════════════════════════════════════════╗")
+    print("║    📡 ClipStack Relay Server             ║")
+    print("╠══════════════════════════════════════════╣")
+    print(f"║  Host:   ws://{host}:{port:<18}║")
+    print(f"║  Code:   {code:<30}║")
+    print("╠══════════════════════════════════════════╣")
+    print("║  Share this code with connecting device: ║")
+    print(f"║  cs sync connect ws://<ip>:{port}         ║")
+    print(f"║           --code {code:<23}║")
+    print("╚══════════════════════════════════════════╝")
+    print()
+    print("Press Ctrl+C to stop.")
+    print()
+
+    import logging
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    server = RelayServer(host=host, port=port)
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        print("\n👋 Relay server stopped.")
+
+
+def cmd_match(args, store: ClipStore):
+    """Generate a match code for clipboard sync pairing."""
+    try:
+        from .sync import generate_match_code
+    except ImportError:
+        print(f"{RED}Error: sync module not available. Install with: pip install clipstack[sync]{RESET}", file=sys.stderr)
+        sys.exit(1)
+
+    code = generate_match_code()
+    print(f"{GREEN}🔑 Match code:{RESET} {code}")
+    print(f"Use this code to pair devices with 'cs sync connect'")
+
+
+# ---------------------------------------------------------------------------
+# Argument parser
+# ---------------------------------------------------------------------------
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser."""
     parser = argparse.ArgumentParser(
         prog="cs",
         description="📋 ClipStack — CLI clipboard stack manager",
         epilog="Examples:\n"
-               "  cs push \"hello world\"          Push text\n"
-               "  echo \"data\" | cs push          Pipe input\n"
-               "  cs pop                         Pop top entry\n"
-               "  cs list                        List recent entries\n"
-               "  cs search \"api key\"            Search entries\n"
-               "  cs tag 3 nginx docker          Tag entry #3\n"
-               "  cs pin 5                       Pin entry #5\n"
-               "  cs get 5 -c                    Get entry content only\n",
+        "  cs push \"hello world\"     Push text\n"
+        "  echo \"data\" | cs push     Pipe input\n"
+        "  cs push --clipboard       Push from system clipboard\n"
+        "  cs pop                    Pop top entry\n"
+        "  cs list                   List recent entries\n"
+        "  cs search \"api key\"       Search entries\n"
+        "  cs yank 5                 Copy entry #5 to clipboard\n"
+        "  cs paste                  Push system clipboard content\n"
+        "  cs tag 3 nginx docker     Tag entry #3\n"
+        "  cs pin 5                  Pin entry #5\n"
+        "  cs relay                  Start sync relay server\n",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -201,6 +484,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_push = subparsers.add_parser("push", help="Push content onto the stack")
     p_push.add_argument("content", nargs="*", help="Content text (or pipe stdin)")
     p_push.add_argument("-t", "--tag", action="append", help="Add tag (repeatable)")
+    p_push.add_argument("-b", "--clipboard", action="store_true", help="Push from system clipboard")
 
     # pop
     subparsers.add_parser("pop", help="Pop the top entry")
@@ -216,11 +500,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_search = subparsers.add_parser("search", help="Search entries (FTS5)")
     p_search.add_argument("query", nargs="+", help="Search terms")
     p_search.add_argument("-n", "--limit", type=int, default=20, help="Max results")
+    p_search.add_argument("-v", "--verbose", action="store_true", help="Show full content")
 
     # get
     p_get = subparsers.add_parser("get", help="Get entry by ID")
     p_get.add_argument("id", type=int, help="Entry ID")
     p_get.add_argument("-c", "--copy", action="store_true", help="Output content only (for piping)")
+
+    # yank
+    p_yank = subparsers.add_parser("yank", help="Copy entry content to system clipboard")
+    p_yank.add_argument("id", type=int, help="Entry ID")
+
+    # paste
+    p_paste = subparsers.add_parser("paste", help="Push system clipboard content")
+    p_paste.add_argument("-t", "--tag", action="append", help="Add tag (repeatable)")
 
     # delete
     p_delete = subparsers.add_parser("delete", aliases=["rm", "del"], help="Delete an entry")
@@ -243,8 +536,32 @@ def build_parser() -> argparse.ArgumentParser:
     # stats
     subparsers.add_parser("stats", help="Show storage statistics")
 
+    # sync (with sub-actions)
+    p_sync = subparsers.add_parser("sync", help="Cross-device sync commands")
+    sync_sub = p_sync.add_subparsers(dest="sync_action", help="Sync actions")
+
+    p_serve = sync_sub.add_parser("serve", help="Start WebSocket relay server")
+    p_serve.add_argument("--host", default="0.0.0.0", help="Host to bind (default: 0.0.0.0)")
+    p_serve.add_argument("--port", type=int, default=9876, help="Port (default: 9876)")
+
+    p_conn = sync_sub.add_parser("connect", help="Connect to a relay server")
+    p_conn.add_argument("url", help="Relay server WebSocket URL (e.g. ws://192.168.1.100:9876)")
+    p_conn.add_argument("-c", "--code", required=True, help="Match code for pairing")
+
+    # relay (quick-start alias)
+    p_relay = subparsers.add_parser("relay", help="Quick-start relay server")
+    p_relay.add_argument("--host", default="0.0.0.0", help="Host to bind (default: 0.0.0.0)")
+    p_relay.add_argument("--port", type=int, default=9876, help="Port (default: 9876)")
+
+    # match
+    subparsers.add_parser("match", help="Generate a match code for pairing")
+
     return parser
 
+
+# ---------------------------------------------------------------------------
+# Main entry point
+# ---------------------------------------------------------------------------
 
 def main():
     """Main entry point."""
@@ -264,6 +581,8 @@ def main():
         "ls": cmd_list,
         "search": cmd_search,
         "get": cmd_get,
+        "yank": cmd_yank,
+        "paste": cmd_paste,
         "delete": cmd_delete,
         "rm": cmd_delete,
         "del": cmd_delete,
@@ -271,6 +590,9 @@ def main():
         "tag": cmd_tag,
         "clear": cmd_clear,
         "stats": cmd_stats,
+        "sync": cmd_sync,
+        "relay": cmd_relay,
+        "match": cmd_match,
     }
 
     handler = commands.get(args.command)
